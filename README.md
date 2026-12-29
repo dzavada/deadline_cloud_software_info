@@ -124,6 +124,7 @@ deadline_software_viewer.py
 
 ### Data Display
 
+- **Application Tabs**: Packages are grouped by the name before the first dash (`maya-yeti` appears under Maya), with an All tab for the full list
 - **Sortable Table**: Click column headers to sort data
 - **Row Selection**: Select rows to highlight data
 - **Alternating Colors**: Easy-to-read alternating row colors
@@ -305,6 +306,12 @@ This tool is provided as-is for use with AWS Deadline Cloud.
 
 ## Version History
 
+- **v1.1.0** (2026-12-29)
+  - Results grouped into one tab per application
+  - Fixed "No software packages found" with newer Deadline CLI versions that return JSON
+  - Fixed longer package lists being cut off at 100 log lines
+  - Fixed a crash when background requests overlapped
+  - Improved text contrast and font sizes, including in macOS dark mode
 - **v1.0.0** (2024-12) - Initial release
   - Modern Qt6 GUI interface
   - Job submission and monitoring
