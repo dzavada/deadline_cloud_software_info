@@ -9,8 +9,11 @@ AWS Deadline Cloud Software Viewer
 A modern Qt application to query and display available software packages
 """
 
+import os
+import signal
 import sys
 import subprocess
+import threading
 import json
 import re
 import yaml
@@ -22,13 +25,97 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QStatusBar, QMessageBox, QProgressBar, QHeaderView, QGroupBox,
-    QTextEdit, QSplitter, QComboBox
+    QTextEdit, QSplitter, QComboBox, QTabWidget
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize
 from PyQt6.QtGui import QFont, QPalette, QColor, QIcon
 
 
-class JobSubmitter(QThread):
+__version__ = "1.1.0"
+
+
+class TaskCancelled(BaseException):
+    """Stops a cancelled worker; BaseException so `except Exception` won't catch it"""
+
+
+class CliThread(QThread):
+    """Background thread that runs Deadline CLI commands and can be cancelled"""
+    
+    def __init__(self):
+        super().__init__()
+        self._cancelled = threading.Event()
+        self._process = None
+        self._process_lock = threading.Lock()
+    
+    def run(self):
+        try:
+            self.work()
+        except TaskCancelled:
+            pass
+    
+    def work(self):
+        """Do the thread's work (implemented by subclasses)"""
+        raise NotImplementedError
+    
+    def run_cli(self, cmd: List[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+        """Run a command, raising on failure, timeout or cancellation"""
+        with self._process_lock:
+            if self._cancelled.is_set():
+                raise TaskCancelled()
+            # A separate process group lets us also stop the CLI's child processes
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name != "nt")
+            )
+            self._process = process
+        
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_process(force=True)
+            process.communicate()
+            raise
+        finally:
+            with self._process_lock:
+                self._process = None
+        
+        if self._cancelled.is_set():
+            raise TaskCancelled()
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+    
+    def pause(self, seconds: float):
+        """Sleep, waking immediately if cancelled"""
+        if self._cancelled.wait(seconds):
+            raise TaskCancelled()
+    
+    def cancel(self, force: bool = False):
+        """Ask the thread to stop and end any command it is running"""
+        self._cancelled.set()
+        self._kill_process(force)
+    
+    def _kill_process(self, force: bool):
+        with self._process_lock:
+            process = self._process
+            if process is None or process.poll() is not None:
+                return
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                        capture_output=True
+                    )
+                else:
+                    os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+            except OSError:
+                pass
+
+
+class JobSubmitter(CliThread):
     """Background thread for job submission and monitoring"""
     
     status_update = pyqtSignal(str)
@@ -44,9 +131,8 @@ class JobSubmitter(QThread):
         self.bundle_path = bundle_path
         self.conda_channel = conda_channel
         self.job_id = None
-        self._running = True
     
-    def run(self):
+    def work(self):
         """Submit job and monitor until completion"""
         try:
             # Submit the job
@@ -88,12 +174,7 @@ class JobSubmitter(QThread):
                 "--parameter", f"CondaChannel={self.conda_channel}"
             ]
             
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=True
-            )
+            result = self.run_cli(cmd)
             
             # Parse output to get job ID
             # The output may be YAML or plain text with job ID
@@ -128,7 +209,7 @@ class JobSubmitter(QThread):
         check_interval = 5  # Check every 5 seconds
         elapsed = 0
         
-        while self._running and elapsed < max_wait:
+        while elapsed < max_wait:
             try:
                 # Check job status
                 status_cmd = [
@@ -138,12 +219,7 @@ class JobSubmitter(QThread):
                     "--job-id", self.job_id
                 ]
                 
-                result = subprocess.run(
-                    status_cmd,
-                    capture_output=True,
-                    text=True,
-                    check=True
-                )
+                result = self.run_cli(status_cmd)
                 
                 # Parse YAML output
                 data = yaml.safe_load(result.stdout)
@@ -158,7 +234,7 @@ class JobSubmitter(QThread):
                 if task_run_status == "SUCCEEDED":
                     # Wait for logs to be available in CloudWatch (5 second delay)
                     self.status_update.emit("Tasks completed, waiting for logs...")
-                    QThread.msleep(5000)  # 5 second wait
+                    self.pause(5)
                     # Tasks finished successfully, get output
                     return self._get_job_logs()
                 elif task_run_status in ["FAILED", "CANCELED"]:
@@ -173,16 +249,13 @@ class JobSubmitter(QThread):
                 self.progress_update.emit(int(progress))
                 
                 # Wait before next check
-                QThread.msleep(check_interval * 1000)
+                self.pause(check_interval)
                 elapsed += check_interval
                 
             except Exception as e:
                 raise Exception(f"Status check failed: {str(e)}")
         
-        if elapsed >= max_wait:
-            raise Exception("Job timeout - exceeded maximum wait time")
-        
-        return None
+        raise Exception("Job timeout - exceeded maximum wait time")
     
     def _get_job_logs(self) -> str:
         """Retrieve job logs using deadline job logs command"""
@@ -190,16 +263,16 @@ class JobSubmitter(QThread):
             # Use the deadline job logs command to retrieve logs
             logs_cmd = [
                 "deadline", "job", "logs",
-                "--job-id", self.job_id
+                "--farm-id", self.farm_id,
+                "--queue-id", self.queue_id,
+                "--job-id", self.job_id,
+                # The CLI returns only the last 100 lines by default, which cuts
+                # off longer package lists. 10,000 is the CloudWatch maximum.
+                "--limit", "10000",
+                "--output", "json"
             ]
             
-            result = subprocess.run(
-                logs_cmd,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=60
-            )
+            result = self.run_cli(logs_cmd, timeout=60)
             
             # Return the full log output
             return result.stdout
@@ -208,82 +281,70 @@ class JobSubmitter(QThread):
             raise Exception(f"Failed to retrieve job logs: {e.stderr}")
         except subprocess.TimeoutExpired:
             raise Exception("Timeout while retrieving job logs")
-    
-    def stop(self):
-        """Stop the thread"""
-        self._running = False
 
 
 class SoftwareParser:
     """Parse conda output to extract software information"""
     
-    @staticmethod
-    def parse_conda_output(output: str) -> List[Dict[str, str]]:
+    # Timestamp prefix on text-format log lines, e.g.
+    # [2025-12-03T21:49:43.773000+00:00] or 2025/12/10 11:04:25-05:00
+    TIMESTAMP_PATTERN = re.compile(
+        r'^\s*(?:\[\d{4}-\d{2}-\d{2}T[^\]]+\]|\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\S*)\s?'
+    )
+    HEADER_PATTERN = re.compile(r'^#?\s*Name\s+Version\s+Build\s+Channel\s*$')
+    # name, version (always contains a digit), build, channel
+    PACKAGE_PATTERN = re.compile(
+        r'^([a-zA-Z0-9_][\w.\-]*)\s+(?=\S*\d)([\w.+!\-]+)\s+([\w.+\-]+)\s+(\S+)$'
+    )
+    
+    @classmethod
+    def _extract_messages(cls, output: str) -> List[str]:
+        """Return the plain log messages from JSON or text CLI output"""
+        try:
+            data = json.loads(output)
+        except ValueError:
+            data = None
+        
+        if isinstance(data, dict) and isinstance(data.get("events"), list):
+            text = '\n'.join(event.get("message") or "" for event in data["events"])
+            return text.splitlines()
+        
+        return [cls.TIMESTAMP_PATTERN.sub('', line) for line in output.splitlines()]
+    
+    @classmethod
+    def parse_conda_output(cls, output: str) -> List[Dict[str, str]]:
         """
-        Parse conda search output and extract software info
+        Parse `deadline job logs` output and extract the conda search results
+        
+        Accepts both the CLI's JSON output and its timestamped text output.
         
         Returns:
-            List of dictionaries with keys: name, version, build
+            List of dictionaries with keys: name, version, build, channel
         """
+        messages = [message.strip() for message in cls._extract_messages(output)]
+        
+        # Package rows follow the conda table header, so skip everything before it
+        for index, message in enumerate(messages):
+            if cls.HEADER_PATTERN.match(message):
+                messages = messages[index + 1:]
+                break
+        
         software_list = []
-        
-        # Look for lines matching conda package format with various timestamp formats
-        # Examples:
-        # [2025-12-03T21:49:43.773000+00:00] blender 3.6.23 481731fa3deb7292fd3d0f1fbec830787d44c023_0 deadline-cloud
-        # 2025/12/10 11:04:25-05:00 blender                        4.5.4      hb0f4dca_0  Conda/Default
-        # Pattern matches timestamp, then package name, version, build, and channel (with flexible spacing)
-        
-        # Pattern that matches both timestamp formats with multiple spaces between columns
-        # Format 1: [2025-12-03T21:49:43.773000+00:00] package version build channel
-        # Format 2: 2025/12/10 11:04:25-05:00 package    version    build    channel (columnar with multiple spaces)
-        pattern1 = r'^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{2}:\d{2}\]\s+([a-zA-Z0-9_\-]+)\s+([a-zA-Z0-9\._]+)\s+([a-zA-Z0-9_\-]+)\s+([a-zA-Z0-9_\-/]+)\s*$'
-        pattern2 = r'^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\s+([a-zA-Z0-9_\-]+)\s+([a-zA-Z0-9\._]+)\s+([a-zA-Z0-9_\-]+)\s+([a-zA-Z0-9_\-/]+)\s*$'
-
-        
-        for line in output.split('\n'):
-            # Skip header lines, empty lines, and system messages
-            if not line.strip() or line.strip().startswith('#'):
-                continue
-            
-            # Skip conda table header line
-            if 'Name' in line and 'Version' in line and 'Build' in line:
-                continue
-            
-            # Skip system log messages - be more specific to avoid false positives
-            lower_line = line.lower()
-            if any(pattern in lower_line for pattern in [
-                'process pid', 'exited with code', 'retrieving logs', 'retrieved ', 
-                'uploading output', 'job attachments', 'session session',
-                'worker 0 of 0', 'messages (0 of 0)'
-            ]):
-                continue
-            
-            # Skip separator lines
-            if line.strip().startswith('---') or line.strip() == '':
-                continue
-                
-            # Try both patterns
-            match = re.search(pattern1, line) or re.search(pattern2, line)
+        for message in messages:
+            match = cls.PACKAGE_PATTERN.match(message)
             if match:
-                name = match.group(1)
-                version = match.group(2)
-                build = match.group(3)
-                channel = match.group(4)
-                
-                # Filter out non-package lines (like system info, conda commands, etc.)
-                # Package names should be lowercase alphanumeric with hyphens/underscores
-                if re.match(r'^[a-z0-9_\-]+$', name, re.IGNORECASE):
-                    software_list.append({
-                        'name': name,
-                        'version': version,
-                        'build': build,
-                        'channel': channel
-                    })
+                name, version, build, channel = match.groups()
+                software_list.append({
+                    'name': name,
+                    'version': version,
+                    'build': build,
+                    'channel': channel
+                })
         
         return software_list
 
 
-class FarmQueueLoader(QThread):
+class FarmQueueLoader(CliThread):
     """Background thread for loading farms and queues"""
     
     farms_loaded = pyqtSignal(list)  # Emits list of farms
@@ -294,7 +355,7 @@ class FarmQueueLoader(QThread):
         super().__init__()
         self.farm_id = farm_id
     
-    def run(self):
+    def work(self):
         """Load farms or queues"""
         try:
             if self.farm_id:
@@ -311,12 +372,7 @@ class FarmQueueLoader(QThread):
     def _load_farms(self) -> List[Dict[str, str]]:
         """Load available farms"""
         try:
-            result = subprocess.run(
-                ["deadline", "farm", "list"],
-                capture_output=True,
-                text=True,
-                check=True
-            )
+            result = self.run_cli(["deadline", "farm", "list"])
             
             # Parse YAML output
             farms = yaml.safe_load(result.stdout)
@@ -338,12 +394,7 @@ class FarmQueueLoader(QThread):
     def _load_queues(self) -> List[Dict[str, str]]:
         """Load queues for a specific farm"""
         try:
-            result = subprocess.run(
-                ["deadline", "queue", "list", "--farm-id", self.farm_id],
-                capture_output=True,
-                text=True,
-                check=True
-            )
+            result = self.run_cli(["deadline", "queue", "list", "--farm-id", self.farm_id])
             
             # Parse YAML output
             queues = yaml.safe_load(result.stdout)
@@ -363,7 +414,7 @@ class FarmQueueLoader(QThread):
             raise Exception("Failed to parse queues data")
 
 
-class ConnectionChecker(QThread):
+class ConnectionChecker(CliThread):
     """Background thread for checking AWS Deadline Cloud connection"""
     
     connection_status = pyqtSignal(bool, str)  # (is_connected, message)
@@ -373,7 +424,7 @@ class ConnectionChecker(QThread):
         super().__init__()
         self.timeout = timeout
     
-    def run(self):
+    def work(self):
         """Check connection to AWS Deadline Cloud"""
         try:
             # First, check Deadline CLI version
@@ -381,13 +432,7 @@ class ConnectionChecker(QThread):
             if version_check:
                 self.version_warning.emit(version_check)
             
-            result = subprocess.run(
-                ["deadline", "farm", "list"],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=True
-            )
+            result = self.run_cli(["deadline", "farm", "list"], timeout=self.timeout)
             
             # If we get here, we're connected
             try:
@@ -412,13 +457,7 @@ class ConnectionChecker(QThread):
     def _check_version(self) -> Optional[str]:
         """Check Deadline CLI version and return warning if below minimum"""
         try:
-            result = subprocess.run(
-                ["deadline", "--version"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True
-            )
+            result = self.run_cli(["deadline", "--version"], timeout=5)
             
             # Parse version from output (e.g., "deadline version 0.51.1")
             output = result.stdout.strip()
@@ -446,10 +485,13 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.job_thread = None
-        self.loader_thread = None
+        self.farm_loader = None
+        self.queue_loader = None
+        self.active_threads = set()  # Keeps running threads from being destroyed
         self.connection_checker = None
         self.farms_data = []
         self.queues_data = []
+        self.software_list = []
         self.init_ui()
         self.load_settings()
         # Check connection status on startup with extended timeout (90 seconds)
@@ -464,7 +506,7 @@ class MainWindow(QMainWindow):
     
     def init_ui(self):
         """Initialize the user interface"""
-        self.setWindowTitle("AWS Deadline Cloud - Software Viewer")
+        self.setWindowTitle(f"AWS Deadline Cloud - Software Viewer v{__version__}")
         self.setMinimumSize(1000, 700)
         
         # Apply modern styling
@@ -485,6 +527,7 @@ class MainWindow(QMainWindow):
         title_font.setPointSize(18)
         title_font.setBold(True)
         title.setFont(title_font)
+        title.setStyleSheet("font-size: 24px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         main_layout.addWidget(title)
         
@@ -495,7 +538,7 @@ class MainWindow(QMainWindow):
         # Farm ID with dropdown and refresh
         farm_layout = QHBoxLayout()
         farm_label = QLabel("Farm:")
-        farm_label.setFixedWidth(100)
+        farm_label.setFixedWidth(120)
         self.farm_combo = QComboBox()
         self.farm_combo.setEditable(True)
         self.farm_combo.setPlaceholderText("Select or enter farm ID...")
@@ -540,7 +583,7 @@ class MainWindow(QMainWindow):
         # Queue ID with dropdown and refresh
         queue_layout = QHBoxLayout()
         queue_label = QLabel("Queue:")
-        queue_label.setFixedWidth(100)
+        queue_label.setFixedWidth(120)
         self.queue_combo = QComboBox()
         self.queue_combo.setEditable(True)
         self.queue_combo.setPlaceholderText("Select or enter queue ID...")
@@ -584,7 +627,7 @@ class MainWindow(QMainWindow):
         # Conda Channel with dropdown
         channel_layout = QHBoxLayout()
         channel_label = QLabel("Conda Channel:")
-        channel_label.setFixedWidth(100)
+        channel_label.setFixedWidth(120)
         self.channel_combo = QComboBox()
         self.channel_combo.setEditable(True)
         self.channel_combo.setPlaceholderText("Select or enter conda channel...")
@@ -602,7 +645,7 @@ class MainWindow(QMainWindow):
         # Action buttons
         button_layout = QHBoxLayout()
         
-        self.submit_btn = QPushButton("Submit Job & Fetch Software List")
+        self.submit_btn = QPushButton("Submit Job && Fetch Software List")
         self.submit_btn.setMinimumHeight(40)
         self.submit_btn.clicked.connect(self.submit_job)
         
@@ -623,61 +666,45 @@ class MainWindow(QMainWindow):
         # Software table
         table_label = QLabel("Available Software Packages:")
         table_label_font = QFont()
-        table_label_font.setPointSize(12)
+        table_label_font.setPointSize(14)
         table_label_font.setBold(True)
         table_label.setFont(table_label_font)
+        table_label.setStyleSheet("font-size: 16px;")
         main_layout.addWidget(table_label)
         
-        self.software_table = QTableWidget()
-        self.software_table.setColumnCount(3)
-        self.software_table.setHorizontalHeaderLabels(["Name", "Version", "Build Hash"])
-        
-        # Configure table appearance
-        header = self.software_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        
-        self.software_table.setAlternatingRowColors(True)
-        self.software_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.software_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        
-        main_layout.addWidget(self.software_table)
+        # One tab per application, plus an "All" tab
+        self.software_tabs = QTabWidget()
+        self.software_tabs.setDocumentMode(True)
+        self.software_tabs.setUsesScrollButtons(True)
+        self.software_tabs.tabBar().setExpanding(False)
+        self.software_tabs.tabBar().setDrawBase(False)
+        self.show_software([])
+        main_layout.addWidget(self.software_tabs, 1)
         
         # Status bar with connection indicator
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         
         # Status display (left side of status bar) - shows job progress
-        self.status_display = QLabel("Ready")
-        self.status_display.setStyleSheet("""
-            padding: 8px 12px; 
-            font-weight: bold; 
-            font-size: 13px;
-            color: #000000;
-            background-color: #E8F5E9;
-            border-radius: 4px;
-            border: 2px solid #4CAF50;
-        """)
+        self.status_display = QLabel()
+        self.set_status("Ready to submit job", "success")
         self.status_bar.addWidget(self.status_display)
-
         
         # Connection status indicator (right side of status bar)
         self.connection_indicator = QLabel("⚫ Checking...")
         self.connection_indicator.setStyleSheet("padding: 5px; font-weight: bold;")
         self.status_bar.addPermanentWidget(self.connection_indicator)
         
-        self.status_bar.showMessage("Ready to submit job")
-        
         # Info label
-        info_label = QLabel("ℹThis tool queries the deadline-cloud conda channel for available software packages")
-        info_label.setStyleSheet("color: #666; font-style: italic;")
+        info_label = QLabel("Lists the software packages available in the selected conda channel")
+        info_label.setStyleSheet("color: #4A5560; font-size: 13px;")
         main_layout.addWidget(info_label)
     
     def apply_modern_style(self):
         """Apply Amazon-inspired styling"""
+        arrow_path = (Path(__file__).resolve().parent / "icons" / "chevron-down.png").as_posix()
         self.setStyleSheet("""
-            QMainWindow {
+            QMainWindow, QMessageBox {
                 background-color: #EAEDED;
             }
             QGroupBox {
@@ -699,7 +726,7 @@ class MainWindow(QMainWindow):
                 border: 1px solid #D5D9D9;
                 border-radius: 4px;
                 background-color: #FFFFFF;
-                font-size: 12px;
+                font-size: 14px;
                 color: #232F3E;
             }
             QLineEdit:focus, QComboBox:focus {
@@ -708,14 +735,12 @@ class MainWindow(QMainWindow):
             }
             QComboBox::drop-down {
                 border: none;
-                width: 20px;
+                width: 28px;
             }
             QComboBox::down-arrow {
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 5px solid #232F3E;
-                margin-right: 5px;
+                image: url("ARROW_ICON");
+                width: 12px;
+                height: 12px;
             }
             QComboBox QAbstractItemView {
                 background-color: #FFFFFF;
@@ -731,23 +756,42 @@ class MainWindow(QMainWindow):
                 border-radius: 4px;
                 padding: 10px 20px;
                 font-weight: bold;
-                font-size: 13px;
+                font-size: 14px;
             }
             QPushButton:hover {
                 background-color: #EC7211;
             }
             QPushButton:pressed {
-                background-color: #D35400;
+                background-color: #E07B00;
             }
             QPushButton:disabled {
-                background-color: #D5D9D9;
-                color: #879196;
+                background-color: #DDE1E1;
+                color: #4F5B66;
+            }
+            QTabBar::tab {
+                background-color: #DDE1E1;
+                color: #232F3E;
+                font-size: 14px;
+                font-weight: bold;
+                padding: 8px 18px;
+                margin-right: 3px;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }
+            QTabBar::tab:hover {
+                background-color: #FFE6CC;
+            }
+            QTabBar::tab:selected {
+                background-color: #FF9900;
             }
             QTableWidget {
                 border: 1px solid #D5D9D9;
                 border-radius: 4px;
                 background-color: #FFFFFF;
-                gridline-color: #EAEDED;
+                alternate-background-color: #F3F5F6;
+                gridline-color: #D5D9D9;
+                color: #232F3E;
+                font-size: 14px;
             }
             QTableWidget::item {
                 padding: 8px;
@@ -763,6 +807,11 @@ class MainWindow(QMainWindow):
                 padding: 10px;
                 border: none;
                 font-weight: bold;
+                font-size: 14px;
+            }
+            QTableCornerButton::section {
+                background-color: #232F3E;
+                border: none;
             }
             QProgressBar {
                 border: 1px solid #D5D9D9;
@@ -781,8 +830,9 @@ class MainWindow(QMainWindow):
             }
             QLabel {
                 color: #232F3E;
+                font-size: 14px;
             }
-        """)
+        """.replace("ARROW_ICON", arrow_path))
     
     def load_settings(self):
         """Load saved settings (farm, queue IDs, and conda channel)"""
@@ -812,16 +862,36 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
     
+    def start_thread(self, thread: CliThread):
+        """Start a thread and keep a reference to it until it has finished"""
+        self.active_threads.add(thread)
+        thread.finished.connect(lambda: self.active_threads.discard(thread))
+        thread.start()
+    
+    def closeEvent(self, event):
+        """Stop background work before the window and its threads are destroyed"""
+        self.connection_timer.stop()
+        threads = list(self.active_threads)
+        for thread in threads:
+            thread.cancel()
+        for thread in threads:
+            if not thread.wait(3000):
+                thread.cancel(force=True)
+                thread.wait()
+        super().closeEvent(event)
+    
     def refresh_farms(self):
         """Load available farms from AWS"""
-        self.status_bar.showMessage("Loading farms...")
+        self.set_loader_status("Loading farms...")
         self.refresh_farms_btn.setEnabled(False)
         
         # Start loader thread
-        self.loader_thread = FarmQueueLoader()
-        self.loader_thread.farms_loaded.connect(self.handle_farms_loaded)
-        self.loader_thread.error_occurred.connect(self.handle_loader_error)
-        self.loader_thread.start()
+        if self.farm_loader is not None:
+            self.farm_loader.cancel()
+        self.farm_loader = FarmQueueLoader()
+        self.farm_loader.farms_loaded.connect(self.handle_farms_loaded)
+        self.farm_loader.error_occurred.connect(self.handle_loader_error)
+        self.start_thread(self.farm_loader)
     
     def refresh_queues(self):
         """Load available queues for selected farm"""
@@ -834,14 +904,17 @@ class MainWindow(QMainWindow):
         if " (" in farm_id:
             farm_id = farm_id.split(" (")[1].rstrip(")")
         
-        self.status_bar.showMessage(f"Loading queues for {farm_id}...")
+        self.set_loader_status(f"Loading queues for {farm_id}...")
         self.refresh_queues_btn.setEnabled(False)
         
         # Start loader thread
-        self.loader_thread = FarmQueueLoader(farm_id)
-        self.loader_thread.queues_loaded.connect(self.handle_queues_loaded)
-        self.loader_thread.error_occurred.connect(self.handle_loader_error)
-        self.loader_thread.start()
+        # Drop any earlier request so its queues can't replace this farm's
+        if self.queue_loader is not None:
+            self.queue_loader.cancel()
+        self.queue_loader = FarmQueueLoader(farm_id)
+        self.queue_loader.queues_loaded.connect(self.handle_queues_loaded)
+        self.queue_loader.error_occurred.connect(self.handle_loader_error)
+        self.start_thread(self.queue_loader)
     
     def on_farm_changed(self, text: str):
         """Handle farm selection change"""
@@ -865,7 +938,8 @@ class MainWindow(QMainWindow):
         self.farms_data = farms
         current_text = self.farm_combo.currentText()
         
-        # Update combo box
+        # Update combo box without triggering a queue refresh for every change
+        self.farm_combo.blockSignals(True)
         self.farm_combo.clear()
         for farm in farms:
             display_text = f"{farm['name']} ({farm['id']})"
@@ -878,9 +952,12 @@ class MainWindow(QMainWindow):
                 self.farm_combo.setCurrentIndex(index)
             else:
                 self.farm_combo.setCurrentText(current_text)
+        self.farm_combo.blockSignals(False)
+        if self.farm_combo.currentText() != current_text:
+            self.on_farm_changed(self.farm_combo.currentText())
         
         self.refresh_farms_btn.setEnabled(True)
-        self.status_bar.showMessage(f"Loaded {len(farms)} farms")
+        self.set_loader_status(f"Loaded {len(farms)} farms")
     
     def handle_queues_loaded(self, queues: List[Dict[str, str]]):
         """Handle successfully loaded queues"""
@@ -902,38 +979,40 @@ class MainWindow(QMainWindow):
                 self.queue_combo.setCurrentText(current_text)
         
         self.refresh_queues_btn.setEnabled(True)
-        self.status_bar.showMessage(f"Loaded {len(queues)} queues")
+        self.set_loader_status(f"Loaded {len(queues)} queues")
     
     def handle_loader_error(self, error_message: str):
         """Handle errors loading farms/queues"""
         self.refresh_farms_btn.setEnabled(True)
         self.refresh_queues_btn.setEnabled(True)
-        self.status_bar.showMessage("Failed to load data")
         
         # Don't show error dialog on initial load, just log to status
-        if "Failed to load" in error_message:
-            self.status_bar.showMessage(f"Error: {error_message}")
+        self.set_loader_status(f"Error: {' '.join(error_message.split())[:120]}", "error")
     
     def check_connection(self, timeout: int = 30):
         """Check connection to AWS Deadline Cloud"""
+        # A slow check may still be running when the timer fires again
+        if self.connection_checker is not None and self.connection_checker.isRunning():
+            return
+        
         # Start connection checker thread with specified timeout
         self.connection_checker = ConnectionChecker(timeout=timeout)
         self.connection_checker.connection_status.connect(self.handle_connection_status)
         self.connection_checker.version_warning.connect(self.handle_version_warning)
-        self.connection_checker.start()
+        self.start_thread(self.connection_checker)
     
     def handle_connection_status(self, is_connected: bool, message: str):
         """Handle connection status update"""
         if is_connected:
             self.connection_indicator.setText(f"🟢 {message}")
             self.connection_indicator.setStyleSheet(
-                "padding: 5px; font-weight: bold; color: #28a745;"
+                "padding: 5px; font-weight: bold; color: #1B5E20;"
             )
             self.connection_indicator.setToolTip("Connected to AWS Deadline Cloud")
         else:
             self.connection_indicator.setText(f"🔴 {message}")
             self.connection_indicator.setStyleSheet(
-                "padding: 5px; font-weight: bold; color: #dc3545;"
+                "padding: 5px; font-weight: bold; color: #B71C1C;"
             )
             self.connection_indicator.setToolTip(f"Not connected: {message}")
     
@@ -988,7 +1067,7 @@ class MainWindow(QMainWindow):
         self.save_settings()
         
         # Clear previous results
-        self.software_table.setRowCount(0)
+        self.show_software([])
         
         # Show progress bar
         self.progress_bar.setVisible(True)
@@ -1022,69 +1101,44 @@ class MainWindow(QMainWindow):
         self.job_thread.job_id_received.connect(self.display_job_id)
         self.job_thread.job_completed.connect(self.handle_job_completion)
         self.job_thread.error_occurred.connect(self.handle_error)
-        self.job_thread.start()
+        self.start_thread(self.job_thread)
+    
+    def set_status(self, message: str, kind: str = "neutral"):
+        """Show a message in the status bar using dark text on a light tint"""
+        text_color, background, border = {
+            "neutral": ("#232F3E", "#FFFFFF", "#AAB7B8"),
+            "info": ("#0D3C61", "#E3F2FD", "#1976D2"),
+            "progress": ("#663C00", "#FFF3E0", "#EC7211"),
+            "success": ("#1B5E20", "#E8F5E9", "#388E3C"),
+            "error": ("#8B1A1A", "#FDECEA", "#D32F2F"),
+        }[kind]
+        self.status_display.setText(message)
+        self.status_display.setToolTip(message)
+        self.status_display.setStyleSheet(f"""
+            padding: 5px 10px;
+            font-weight: bold;
+            font-size: 13px;
+            color: {text_color};
+            background-color: {background};
+            border-radius: 4px;
+            border: 1px solid {border};
+        """)
+    
+    def set_loader_status(self, message: str, kind: str = "neutral"):
+        """Show farm/queue loading status without hiding a running job's status"""
+        if self.job_thread is None or not self.job_thread.isRunning():
+            self.set_status(message, kind)
     
     def update_status(self, message: str):
-        """Update status display with detailed message and appropriate styling"""
-        # Update main status bar
-        self.status_bar.showMessage(message)
-        
-        # Update status display with color coding
-        if "submitting" in message.lower():
-            # Blue for submission
-            self.status_display.setText(f" {message}")
-            self.status_display.setStyleSheet("""
-                padding: 5px 10px; 
-                font-weight: bold; 
-                color: #FFFFFF;
-                background-color: #2196F3;
-                border-radius: 3px;
-                border: 1px solid #1976D2;
-            """)
-        elif "waiting" in message.lower() or "tasks:" in message.lower():
-            # Yellow/Orange for waiting/in-progress
-            self.status_display.setText(f" {message}")
-            self.status_display.setStyleSheet("""
-                padding: 5px 10px; 
-                font-weight: bold; 
-                color: #FFFFFF;
-                background-color: #FF9800;
-                border-radius: 3px;
-                border: 1px solid #F57C00;
-            """)
-        elif "completed" in message.lower() or "success" in message.lower():
-            # Green for success
-            self.status_display.setText(f"✓ {message}")
-            self.status_display.setStyleSheet("""
-                padding: 5px 10px; 
-                font-weight: bold; 
-                color: #FFFFFF;
-                background-color: #4CAF50;
-                border-radius: 3px;
-                border: 1px solid #388E3C;
-            """)
-        elif "submitted" in message.lower() and "job:" in message.lower():
-            # Light blue for submitted status
-            self.status_display.setText(f"✓ {message}")
-            self.status_display.setStyleSheet("""
-                padding: 5px 10px; 
-                font-weight: bold; 
-                color: #FFFFFF;
-                background-color: #00BCD4;
-                border-radius: 3px;
-                border: 1px solid #0097A7;
-            """)
+        """Update status display for a job progress message"""
+        lower_message = message.lower()
+        if "waiting" in lower_message or "tasks:" in lower_message:
+            kind = "progress"
+        elif "completed" in lower_message:
+            kind = "success"
         else:
-            # Default gray
-            self.status_display.setText(message)
-            self.status_display.setStyleSheet("""
-                padding: 5px 10px; 
-                font-weight: bold; 
-                color: #232F3E;
-                background-color: #E0E0E0;
-                border-radius: 3px;
-                border: 1px solid #BDBDBD;
-            """)
+            kind = "info"
+        self.set_status(message, kind)
     
     def update_progress(self, value: int):
         """Update progress bar"""
@@ -1092,9 +1146,47 @@ class MainWindow(QMainWindow):
     
     def display_job_id(self, job_id: str):
         """Display job ID when received"""
-        # Show job ID in status display
         self.update_status(f"Job submitted: {job_id}")
-        self.status_bar.showMessage(f"Job ID: {job_id} - Monitoring progress...")
+    
+    @staticmethod
+    def group_by_application(software_list: List[Dict[str, str]]) -> Dict[str, List[Dict[str, str]]]:
+        """Group packages by the name before the first dash (maya-yeti -> Maya)"""
+        groups = {}
+        for software in software_list:
+            application = software['name'].split('-', 1)[0].capitalize()
+            groups.setdefault(application, []).append(software)
+        return dict(sorted(groups.items()))
+    
+    def create_software_table(self, software_list: List[Dict[str, str]]) -> QTableWidget:
+        """Create a table listing the given packages"""
+        table = QTableWidget(len(software_list), 3)
+        table.setHorizontalHeaderLabels(["Name", "Version", "Build Hash"])
+        
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        
+        for row, software in enumerate(software_list):
+            for column, key in enumerate(('name', 'version', 'build')):
+                table.setItem(row, column, QTableWidgetItem(software[key]))
+        return table
+    
+    def show_software(self, software_list: List[Dict[str, str]]):
+        """Replace the tabs with an "All" tab and one tab per application"""
+        self.software_list = software_list
+        while self.software_tabs.count():
+            table = self.software_tabs.widget(0)
+            self.software_tabs.removeTab(0)
+            table.deleteLater()
+        
+        self.software_tabs.addTab(self.create_software_table(software_list), "All")
+        for application, packages in self.group_by_application(software_list).items():
+            self.software_tabs.addTab(self.create_software_table(packages), application)
     
     def handle_job_completion(self, output: str):
         """Handle successful job completion"""
@@ -1119,26 +1211,17 @@ class MainWindow(QMainWindow):
                 f"First 500 chars:\n{output[:500]}"
             )
             self.reset_ui()
+            self.set_status("No software packages found", "error")
             return
         
-        # Populate table
-        self.software_table.setRowCount(len(software_list))
-        
-        for row, software in enumerate(software_list):
-            name_item = QTableWidgetItem(software['name'])
-            version_item = QTableWidgetItem(software['version'])
-            build_item = QTableWidgetItem(software['build'])
-            
-            self.software_table.setItem(row, 0, name_item)
-            self.software_table.setItem(row, 1, version_item)
-            self.software_table.setItem(row, 2, build_item)
-        
-        self.status_bar.showMessage(
-            f"Successfully retrieved {len(software_list)} software packages"
-        )
+        # Populate the application tabs
+        self.show_software(software_list)
         
         self.export_btn.setEnabled(True)
         self.reset_ui()
+        self.set_status(
+            f"Successfully retrieved {len(software_list)} software packages", "success"
+        )
         
         QMessageBox.information(
             self,
@@ -1154,25 +1237,18 @@ class MainWindow(QMainWindow):
             f"Job failed:\n\n{error_message}"
         )
         self.reset_ui()
+        self.set_status("Job failed", "error")
     
     def reset_ui(self):
         """Reset UI after job completion or error"""
         self.progress_bar.setVisible(False)
         self.submit_btn.setEnabled(True)
         # Reset status display to ready state
-        self.status_display.setText("Ready")
-        self.status_display.setStyleSheet("""
-            padding: 5px 10px; 
-            font-weight: bold; 
-            color: #232F3E;
-            background-color: #E8F5E9;
-            border-radius: 3px;
-            border: 1px solid #4CAF50;
-        """)
+        self.set_status("Ready to submit job", "success")
     
     def export_to_csv(self):
-        """Export table data to CSV"""
-        if self.software_table.rowCount() == 0:
+        """Export the packages from every tab to CSV"""
+        if not self.software_list:
             return
         
         from PyQt6.QtWidgets import QFileDialog
@@ -1191,10 +1267,10 @@ class MainWindow(QMainWindow):
                     f.write("Name,Version,Build Hash\n")
                     
                     # Write data
-                    for row in range(self.software_table.rowCount()):
-                        name = self.software_table.item(row, 0).text()
-                        version = self.software_table.item(row, 1).text()
-                        build = self.software_table.item(row, 2).text()
+                    for software in self.software_list:
+                        name = software['name']
+                        version = software['version']
+                        build = software['build']
                         f.write(f'"{name}","{version}","{build}"\n')
                 
                 QMessageBox.information(
@@ -1211,10 +1287,34 @@ class MainWindow(QMainWindow):
                 )
 
 
+def configure_app(app: QApplication):
+    """Use a fixed light theme so OS dark mode can't change the text colors"""
+    app.setStyle("Fusion")
+    palette = QPalette()
+    for role, color in {
+        QPalette.ColorRole.Window: "#EAEDED",
+        QPalette.ColorRole.WindowText: "#232F3E",
+        QPalette.ColorRole.Base: "#FFFFFF",
+        QPalette.ColorRole.AlternateBase: "#F3F5F6",
+        QPalette.ColorRole.Text: "#232F3E",
+        QPalette.ColorRole.PlaceholderText: "#5F6B76",
+        QPalette.ColorRole.Button: "#FFFFFF",
+        QPalette.ColorRole.ButtonText: "#232F3E",
+        QPalette.ColorRole.ToolTipBase: "#FFFFFF",
+        QPalette.ColorRole.ToolTipText: "#232F3E",
+        QPalette.ColorRole.Highlight: "#FF9900",
+        QPalette.ColorRole.HighlightedText: "#232F3E",
+    }.items():
+        palette.setColor(role, QColor(color))
+    app.setPalette(palette)
+
+
 def main():
     """Main application entry point"""
     app = QApplication(sys.argv)
+    configure_app(app)
     app.setApplicationName("AWS Deadline Cloud Software Viewer")
+    app.setApplicationVersion(__version__)
     
     window = MainWindow()
     window.show()
